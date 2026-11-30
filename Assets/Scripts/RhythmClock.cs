@@ -37,7 +37,14 @@ public class RhythmClock : MonoBehaviour
     private double dspSongStartTime;
     private bool started = false;
     private bool paused = false;
-    private double dspPausedAt;
+
+    // 재개 카운트다운(되감기 후 3-2-1) 상태. 이 동안 CurrentTime은 되감긴 시각에 얼어있다.
+    private bool resumeCountdownActive = false;
+    private double resumeStartDsp;
+    private float resumeTargetTime;
+    private float resumeFromTime;       // 되감기 연출의 시작 시각(= 일시정지한 시각)
+    private double resumeAnimStartDsp;  // 되감기 연출이 시작된 dspTime
+    private float resumeAnimSeconds;    // 되감기 연출 길이(초). 0이면 연출 없이 즉시 되감는다.
 
     // 외부(NoteSpawner, Note 등)에서 읽어가는, 보정이 반영된 현재 노래 재생 시각
     public float CurrentTime { get; private set; }
@@ -52,6 +59,17 @@ public class RhythmClock : MonoBehaviour
     // 기능: 일시정지 중인지 알려준다. InputJudge가 이 값을 보고 일시정지
     //       중에는 입력을 아예 무시한다.
     public bool IsPaused => paused;
+
+    // 기능: 재개 카운트다운 중인지 알려준다. 이 동안에는 시간이 흐르지 않고 입력도 무시된다.
+    public bool IsResuming => resumeCountdownActive;
+
+    // 기능: 시간이 멈춰있는 상태(일시정지 중이거나 재개 카운트다운 중)인지 알려준다.
+    //       InputJudge가 이 값으로 입력을 막는다.
+    public bool IsFrozen => paused || resumeCountdownActive;
+
+    // 기능: 재개 카운트다운이 끝나기까지 남은 시간(초). 카운트다운 중이 아니면 0.
+    public float ResumeCountdownRemaining =>
+        resumeCountdownActive ? Mathf.Max(0f, (float)(resumeStartDsp - AudioSettings.dspTime)) : 0f;
 
     // 기능: Play()가 이미 호출되어 곡 재생이 예약/진행 중인지 알려준다.
     // 원리: HasStarted와 다르다 — HasStarted는 "리드인(대기 시간)까지 지나
@@ -93,69 +111,109 @@ public class RhythmClock : MonoBehaviour
         musicSource.PlayScheduled(scheduledStartDspTime);
 
         dspSongStartTime = scheduledStartDspTime;
+
+        // CurrentTime을 리드인 시작 값으로 즉시 맞춘다. Update()가 다음에 돌 때까지
+        // 기다리면 그 사이 이전 곡(다시하기라면 직전 시도)의 시각이 그대로 남아 있어서,
+        // 그 프레임에 NoteSpawner가 "이미 지나간" 노트 수십~수백 개를 한꺼번에 스폰해
+        // 버린다(다시하기 직후 노트 폭발 버그). Update()가 계산하는 값과 같은 식이다.
+        CurrentTime = -(float)actualDelay + audioOffset;
+
         started = true;
         paused = false;
+        resumeCountdownActive = false;
     }
 
     // 기능: 재생을 일시정지한다 — 오디오도 멈추고, CurrentTime도 그 순간에서
     //       더 흐르지 않게 얼려둔다.
     // 원리: dspTime은 Time.timeScale과 무관하게 항상 흐르는 하드웨어 시계라서,
     //       "일시정지"라고 해서 저절로 멈추지 않는다. 여기서 직접 paused
-    //       플래그로 Update()의 CurrentTime 갱신을 막아야 한다. 정지한 시각
-    //       (dspPausedAt)을 기억해두는 이유는, Resume()에서 "멈춰있던 만큼"을
-    //       계산해 dspSongStartTime을 뒤로 밀어야 하기 때문이다 — 그렇게
-    //       해야 재개했을 때 CurrentTime이 멈췄던 지점부터 다시 흐른다
-    //       (안 그러면 일시정지 동안 흘러버린 실제 시간만큼 노트가 튀어버린다).
+    //       플래그로 Update()의 CurrentTime 갱신을 막아야 한다.
+    //       오디오는 Pause()가 아니라 항상 Stop()한다 — 재개할 때 Resume()이
+    //       어차피 재생 위치를 직접 지정해서(되감기) PlayScheduled를 새로 걸기
+    //       때문에 이어서 재생할 필요가 없고, Unity의 AudioSource.Pause()/
+    //       UnPause()가 "아직 시작 안 한 예약 재생"을 올바르게 다루지 못하는
+    //       문제(음악이 노트보다 먼저 나오는 현상)도 함께 피할 수 있다.
+    //       재개 카운트다운 중에는 일시정지를 무시한다(되감기 연출과 카운트다운이
+    //       끝날 때까지 기다려야 한다).
     public void Pause()
     {
-        if (!started || paused) return;
+        if (!started || paused || resumeCountdownActive) return;
 
-        // 리드인(카운트다운) 중이라 아직 실제로 재생을 시작하기 전이라면,
-        // PlayScheduled로 걸어둔 예약은 아직 대기 중인 상태다. Unity의
-        // AudioSource.Pause()/UnPause()는 이렇게 "아직 시작 안 한 예약
-        // 재생"을 올바르게 다루지 못한다 — Pause() 후 UnPause()하면 원래
-        // 예약된 미래 시각이 아니라 UnPause()한 바로 그 순간부터 재생이
-        // 시작돼 버려서, 음악이 노트보다 먼저 나오는 문제가 생긴다(직접
-        // 확인됨). 그래서 이 경우엔 아예 Stop()으로 예약 자체를 취소하고,
-        // Resume()에서 새로 계산한 시각으로 PlayScheduled를 다시 건다.
-        // 이미 재생이 시작된 뒤(HasStarted)라면 평범하게 Pause()/UnPause()로
-        // 충분하다.
-        if (HasStarted)
-        {
-            musicSource.Pause();
-        }
-        else
+        if (musicSource != null)
         {
             musicSource.Stop();
         }
-
-        dspPausedAt = AudioSettings.dspTime;
         paused = true;
     }
 
-    // 기능: 일시정지를 풀고 멈췄던 지점부터 다시 재생한다.
-    public void Resume()
+    // 기능: 일시정지를 풀고, DJMAX처럼 곡을 rewindSeconds만큼 되감은 지점에서
+    //       countdownSeconds 동안 카운트다운(그동안 시간은 얼어있다)한 뒤
+    //       그 지점부터 다시 재생한다.
+    // 원리: 되감을 목표 시각(target) = 멈춘 시각 - rewindSeconds (0 아래로는
+    //       내려가지 않는다 — 곡이 시작하기 전 구간(리드인)에서 멈췄다면 되감지
+    //       않는다). Note.cs는 매 프레임 CurrentTime으로 위치를 다시 계산하므로
+    //       CurrentTime만 뒤로 돌려도 화면의 노트들이 저절로 위로 되돌아간다;
+    //       이미 판정되어 사라진 노트는 되살아나지 않고, 아직 살아있는 노트는
+    //       위로 올라갔다가 다시 내려온다.
+    //       카운트다운이 끝나는 순간(startDsp)에 clock이 target에서 정확히 다시
+    //       흐르기 시작하도록 dspSongStartTime을 역산하고, 오디오도 같은 순간에
+    //       target 위치에서 시작하도록 time을 지정한 PlayScheduled로 예약한다
+    //       (target이 곡 시작 전이면 시작 시각만 그만큼 뒤로 미룬다).
+    public void Resume(float rewindSeconds = 0f, float countdownSeconds = 0f, float rewindAnimSeconds = 0f)
     {
         if (!started || !paused) return;
 
-        bool wasStartedBeforePause = HasStarted;
+        float frozen = CurrentTime;
+        float rewind = Mathf.Clamp(rewindSeconds, 0f, Mathf.Max(0f, frozen));
 
-        double pausedDuration = AudioSettings.dspTime - dspPausedAt;
-        dspSongStartTime += pausedDuration; // 멈춰있던 시간만큼 시작 기준점을 뒤로 민다.
+        float target = frozen - rewind;
+        double startDsp = AudioSettings.dspTime + System.Math.Max(countdownSeconds, 0.1f);
 
-        if (wasStartedBeforePause)
+        // 곡 안에서의 재생 위치(초) = CurrentTime에서 audioOffset을 뺀 값.
+        double musicPos = target - audioOffset;
+        dspSongStartTime = startDsp - musicPos;
+
+        if (musicSource != null && musicSource.clip != null)
         {
-            musicSource.UnPause();
-        }
-        else
-        {
-            // Pause()에서 예약을 취소했으므로, 뒤로 밀린 새 시작 시각으로
-            // 다시 예약한다 — 리드인이 남은 만큼 노트가 마저 떨어지고,
-            // CurrentTime이 정확히 0이 되는 시점에 맞춰 재생이 시작된다.
-            musicSource.PlayScheduled(dspSongStartTime);
+            musicSource.Stop();
+            if (musicPos >= musicSource.clip.length)
+            {
+                // 이미 끝난 위치 — 재생할 소리가 없다.
+            }
+            else if (musicPos >= 0)
+            {
+                musicSource.time = (float)musicPos;
+                musicSource.PlayScheduled(startDsp);
+            }
+            else
+            {
+                musicSource.time = 0f;
+                musicSource.PlayScheduled(dspSongStartTime);
+            }
         }
 
+        resumeFromTime = frozen;
+        resumeTargetTime = target;
+        resumeStartDsp = startDsp;
+        resumeAnimStartDsp = AudioSettings.dspTime;
+        resumeAnimSeconds = Mathf.Min(rewindAnimSeconds, countdownSeconds);
+        resumeCountdownActive = true;
+        CurrentTime = frozen; // 연출이 있으면 멈춘 시각에서 출발해 target으로 되돌아간다.
         paused = false;
+    }
+
+    // 기능: 되감기 연출 중의 CurrentTime을 돌려준다 — 멈춘 시각에서 되감긴 시각(target)까지
+    //       smoothstep(천천히 출발해 빨라졌다가 부드럽게 멈춤)으로 보간한다.
+    // 원리: 노트 위치는 매 프레임 CurrentTime으로 다시 계산되므로, 시각을 뒤로
+    //       부드럽게 흘려보내기만 해도 화면의 노트들이 위로 쓸려 올라가는 것처럼
+    //       보인다. 이 구간에는 음악이 재생되지 않고(카운트다운 끝에서 시작),
+    //       시각이 줄어들기만 하므로 노트가 잘못 Miss 처리되는 일도 없다.
+    private float RewindAnimatedTime()
+    {
+        if (resumeAnimSeconds <= 0f) return resumeTargetTime;
+        float p = Mathf.Clamp01((float)((AudioSettings.dspTime - resumeAnimStartDsp) / resumeAnimSeconds));
+        float eased = p * p * (3f - 2f * p);
+        return Mathf.Lerp(resumeFromTime, resumeTargetTime, eased);
     }
 
     // 기능: 매 프레임 CurrentTime(현재 곡 재생 위치, 초)을 갱신한다.
@@ -163,10 +221,21 @@ public class RhythmClock : MonoBehaviour
     //       뒤로 몇 초가 지났는지"가 그대로 나온다. Play()가 아직 호출되지
     //       않았다면(started == false) 아무 것도 하지 않아 CurrentTime이
     //       기본값(0)에 머무르고, NoteSpawner 등도 조용히 대기 상태를 유지한다.
-    //       일시정지 중(paused)에도 갱신을 멈춰서 CurrentTime을 그 자리에 얼려둔다.
+    //       일시정지 중(paused)이나 재개 카운트다운 중에는 CurrentTime을 그
+    //       자리에 얼려둔다 — 카운트다운이 끝나는 프레임부터 정상 계산으로 넘어간다.
     void Update()
     {
         if (!started || paused) return;
+
+        if (resumeCountdownActive)
+        {
+            if (AudioSettings.dspTime < resumeStartDsp)
+            {
+                CurrentTime = RewindAnimatedTime();
+                return;
+            }
+            resumeCountdownActive = false;
+        }
 
         double elapsed = AudioSettings.dspTime - dspSongStartTime;
         CurrentTime = (float)elapsed + audioOffset;

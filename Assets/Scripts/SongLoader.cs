@@ -99,6 +99,11 @@ public class SongLoader : MonoBehaviour
             clock.audioOffset = GameSettings.AudioOffset;
         }
 
+        // 음원 로드를 기다리는 몇 프레임 동안 스포너가 이전 채보로 노트를 더 만들었을 수
+        // 있다(다시하기 때 Retry()가 먼저 비웠어도 그 뒤에 생긴 노트). 새 채보로 갈아끼우기
+        // 직전에 한 번 더 비워서 엉뚱한 노트가 남지 않게 한다.
+        NoteRegistry.ClearAll();
+
         if (noteSpawner != null)
         {
             noteSpawner.chart = difficulty.chart;

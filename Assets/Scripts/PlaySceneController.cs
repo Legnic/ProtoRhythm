@@ -25,6 +25,14 @@ public class PlaySceneController : MonoBehaviour
     public UnityEngine.UI.Button retryButton;
     public UnityEngine.UI.Button backToSelectButton;
 
+    [Header("재개 (DJMAX 방식)")]
+    [Tooltip("재개할 때 곡을 이만큼(초) 되감은 지점에서 다시 시작한다. 노트가 위로 되돌아갔다가 다시 내려온다.")]
+    public float resumeRewindSeconds = 1.5f;
+    [Tooltip("재개 전에 3-2-1을 세는 시간(초). 그동안 시간은 되감긴 지점에 멈춰있고 입력은 무시된다.")]
+    public float resumeCountdownSeconds = 3f;
+    [Tooltip("재개할 때 노트가 위로 되돌아가는 연출 시간(초). 카운트다운 시작과 함께 재생된다. 0이면 즉시 되감는다.")]
+    public float resumeRewindAnimSeconds = 0.6f;
+
     [Header("결과 화면 전환")]
     [Tooltip("음원이 끝난 뒤 결과 화면으로 넘어가기까지 기다리는 여유 시간(초).")]
     public float resultDelaySeconds = 1f;
@@ -66,7 +74,7 @@ public class PlaySceneController : MonoBehaviour
     {
         if (clock == null) return;
 
-        if (Input.GetKeyDown(KeyCode.Escape) && clock.IsActive)
+        if (Input.GetKeyDown(KeyCode.Escape) && clock.IsActive && !clock.IsResuming)
         {
             TogglePause();
         }
@@ -82,6 +90,9 @@ public class PlaySceneController : MonoBehaviour
     // 기능: 일시정지 상태를 켜고 끈다.
     public void TogglePause()
     {
+        // 재개 카운트다운(되감기 연출 포함) 중에는 일시정지를 받지 않는다.
+        if (clock.IsResuming) return;
+
         if (clock.IsPaused)
         {
             Resume();
@@ -101,7 +112,7 @@ public class PlaySceneController : MonoBehaviour
     // 기능: "계속하기" 버튼에 연결한다.
     public void Resume()
     {
-        clock.Resume();
+        clock.Resume(resumeRewindSeconds, resumeCountdownSeconds, resumeRewindAnimSeconds);
         if (pausePanel != null) pausePanel.SetActive(false);
     }
 
