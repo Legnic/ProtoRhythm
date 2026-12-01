@@ -167,7 +167,12 @@ public class RhythmClock : MonoBehaviour
         float rewind = Mathf.Clamp(rewindSeconds, 0f, Mathf.Max(0f, frozen));
 
         float target = frozen - rewind;
-        double startDsp = AudioSettings.dspTime + System.Math.Max(countdownSeconds, 0.1f);
+
+        // 시작 카운트다운(리드인의 앞부분) 도중에 멈췄다면 재개 카운트다운을 따로 하지 않는다 —
+        // 시작 카운트다운이 멈춘 숫자에서 그대로 이어지므로, 여기서 또 세면 3-2-1이 두 번 나온다.
+        // 이 구간은 musicPos가 음수라 오디오는 아래에서 미래 시각으로 예약되므로 준비 시간도 필요 없다.
+        bool inStartCountdown = frozen + noteLeadTime < 0f;
+        double startDsp = AudioSettings.dspTime + (inStartCountdown ? 0.0 : System.Math.Max(countdownSeconds, 0.1f));
 
         // 곡 안에서의 재생 위치(초) = CurrentTime에서 audioOffset을 뺀 값.
         double musicPos = target - audioOffset;
@@ -197,7 +202,7 @@ public class RhythmClock : MonoBehaviour
         resumeStartDsp = startDsp;
         resumeAnimStartDsp = AudioSettings.dspTime;
         resumeAnimSeconds = Mathf.Min(rewindAnimSeconds, countdownSeconds);
-        resumeCountdownActive = true;
+        resumeCountdownActive = !inStartCountdown;
         CurrentTime = frozen; // 연출이 있으면 멈춘 시각에서 출발해 target으로 되돌아간다.
         paused = false;
     }
